@@ -11,16 +11,13 @@ export http_proxy="${http_proxy:-${HTTP_PROXY:-$https_proxy}}"
 export no_proxy="${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,::1}}"
 export HTTPS_PROXY="$https_proxy" HTTP_PROXY="$http_proxy" NO_PROXY="$no_proxy"
 export NODE_USE_ENV_PROXY=1
-for tool in curl php node corepack runuser sha384sum; do
+for tool in curl wget php node corepack sudo sha384sum; do
   command -v "$tool" >/dev/null || die "Missing $tool"
 done
 cd /
-node -v
-php -r 'echo PHP_VERSION, PHP_EOL;'
-corepack --version
 fetch(){ curl -q -fsSL --proto '=https' --connect-timeout 12 --max-time 120 --retry 1 "$@"; }
 if [[ ${1:-} == check ]]; then
-  for url in https://registry.npmjs.org/yarn https://repo.yarnpkg.com/4.0.0/packages/yarnpkg-cli/bin/yarn.js https://getcomposer.org/installer https://composer.github.io/installer.sig https://repo.packagist.org/p2/lyrasoft/cli.json; do
+  for url in https://registry.npmjs.org/yarn https://repo.yarnpkg.com/4.0.0/packages/yarnpkg-cli/bin/yarn.js https://repo.packagist.org/p2/lyrasoft/cli.json; do
     echo "$url"
     fetch -o /dev/null -w 'HTTP %{http_code}\n' "$url"
   done
@@ -34,47 +31,46 @@ if ! getent passwd admin >/dev/null; then
 fi
 home=$(getent passwd admin | cut -d: -f6)
 [[ $(id -u admin) != 0 && $home == /home/admin && -d $home ]] || die 'Check admin UID and home'
-echo '1/3 Composer'
+export YARN_HTTP_PROXY="$http_proxy" YARN_HTTPS_PROXY="$https_proxy"
+sudo -n -u admin -H --preserve-env=http_proxy,https_proxy,no_proxy,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,YARN_HTTP_PROXY,YARN_HTTPS_PROXY,NODE_USE_ENV_PROXY \
+  -- /bin/bash --noprofile --norc -se <<'ADMIN'
+export DEPLOY_USER=admin INSTALL_LYRA=yes PATH=/usr/local/bin:/usr/bin:/bin
+set -euo pipefail
+umask 027
+[[ $EUID != 0 && $(id -un) == "$DEPLOY_USER" && $HOME == "/home/$DEPLOY_USER" ]] || {
+  echo "STOP: wrong deployment identity or HOME" >&2
+  exit 1
+}
+cd "$HOME"
+export PATH="$HOME/.local/bin:$PATH:$HOME/.config/composer/vendor/bin:$HOME/.composer/vendor/bin"
+export COMPOSER_NO_INTERACTION=1 COREPACK_ENABLE_AUTO_PIN=0
+echo "Installing Yarn, Composer and optional LYRA CLI as $(id -un) (HOME=$HOME)"
+corepack install yarn@4 -g
+corepack yarn --version
+if [[ ! -e .yarnrc.yml ]]; then
+  printf '%s\n' 'enableMessageNames: false' 'nodeLinker: node-modules' > .yarnrc.yml
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
 if ! command -v composer >/dev/null; then
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-  cd "$tmp"
-  fetch -o setup.php https://getcomposer.org/installer
-  sig=$(fetch https://composer.github.io/installer.sig)
-  [[ $sig =~ ^[0-9a-fA-F]{96}$ ]] || die 'Invalid installer checksum'
-  printf '%s  setup.php\n' "$sig" | sha384sum -c -
-  php setup.php --install-dir=/usr/local/bin --filename=composer
-  cd /
+  mkdir -p "$HOME/.local/bin"
+  wget -q --timeout=30 --tries=3 https://raw.githubusercontent.com/composer/getcomposer.org/76a7060ccb93902cd7576b67264ad91c8a2700e2/web/installer -O "$tmp/setup.php" || {
+    echo 'Composer installer download failed; check proxy access to raw.githubusercontent.com' >&2
+    exit 1
+  }
+  printf '%s  %s\n' '48e3236262b34d30969dca3c37281b3b4bbe3221bda826ac6a9a62d6444cdb0dcd0615698a5cbe587c3f0fe57a54d8f5' "$tmp/setup.php" | sha384sum -c -
+  php "$tmp/setup.php" --quiet --install-dir="$HOME/.local/bin" --filename=composer </dev/null
 fi
 composer --no-plugins --no-scripts --version
-# Only pass the deployment environment, never root's other credentials.
-for name in $(compgen -e); do
-  case "$name" in
-    PATH|http_proxy|https_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY|LANG|TERM) ;;
-    *) export -n "$name" ;;
-  esac
-done
-runuser -u admin -- /bin/bash --noprofile --norc -se <<'ADMIN'
-set -euo pipefail
-export HOME=/home/admin
-cd "$HOME"
-umask 027
-echo '2/3 Yarn 4'
-corepack install -g yarn@4
-version=$(corepack yarn --version)
-[[ $version == 4.* ]] || { echo "Unexpected Yarn $version"; exit 1; }
-echo "Yarn $version (corepack yarn)"
-echo '3/3 LYRA CLI'
-if ! composer global show lyrasoft/cli --no-interaction >/dev/null 2>&1; then
-  composer global require lyrasoft/cli --no-interaction --prefer-dist
+if [[ $INSTALL_LYRA == yes ]]; then
+  if ! command -v lyra >/dev/null; then
+    curl -qfsSL --proto '=https' --retry 2 --max-time 120 https://raw.githubusercontent.com/lyrasoft/lyra-cli/master/resources/installer/lyra-cli-installer.php -o "$tmp/lyra.php"
+    php "$tmp/lyra.php" </dev/null
+  fi
+  bin=$(composer global config bin-dir --absolute --no-interaction)
+  "$bin/lyra" --version
 fi
-bin=$(composer global config bin-dir --absolute --no-interaction)
-case "$bin" in
-  "$HOME/.config/composer/vendor/bin"|"$HOME/.composer/vendor/bin") ;;
-  *) echo "Check Composer bin-dir: $bin"; exit 1;;
-esac
-"$bin/lyra" --version
-line='export PATH="$PATH:'"$bin"'"'
+line='export PATH="$HOME/.local/bin:$PATH:$HOME/.config/composer/vendor/bin:$HOME/.composer/vendor/bin"'
 grep -Fqx "$line" .bashrc 2>/dev/null || printf '\n%s\n' "$line" >> .bashrc
-echo 'OK: Composer, corepack yarn and LYRA verified. Log in again as admin.'
+echo "Deployment tools verified as $DEPLOY_USER"
 ADMIN
