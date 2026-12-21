@@ -139,10 +139,13 @@ def upgrade(src,dst):
     oldhead,block,oldbody=split(dst)
     need(oldhead==head and oldbody.startswith('\nSITE_CONFIG\n# bash install.sh'),'custom header: update manually')
     backup=dst.with_name('install.sh.before')
-    need(not backup.exists() and not backup.is_symlink(),'backup already exists: '+str(backup))
+    n=1
+    while backup.exists() or backup.is_symlink():
+        n+=1
+        backup=dst.with_name('install.sh.before.'+str(n))
     save(backup,dst.read_text(),0o600)
     save(dst,head+block+body,0o600)
-    log('Updated install.sh, retained configuration. Keep install.sh.before private. Run bash install.sh check.')
+    log(f'Updated install.sh. Private backup: {backup}. Run bash install.sh.')
 
 def preflight():
     need(os.geteuid()==0 and sys.platform=='linux','use root on Ubuntu')
@@ -153,16 +156,12 @@ def preflight():
     for path in [P('/var/www'),root]:
         need(not path.is_symlink() and (not path.exists() or path.is_dir()),'unsafe '+str(path))
     if not marker.exists():
-        need(not state.exists() or (not state.is_symlink() and not any(state.iterdir())),'unexpected bootstrap state')
-        need(not P('/etc/profile.d/site-deploy.sh').exists() and not P('/etc/apt/sources.list.d/site-node.list').exists(),'existing site settings')
-        need(not root.exists() or not any(root.iterdir()),'fresh hosts only: site not empty')
         check_apache(P('/etc/apache2'))
-        for path in ['/var/lib/mysql/mysql','/etc/apt/sources.list.d/nodesource.list','/etc/apt/sources.list.d/nodesource.sources','/usr/local/bin/composer']:
-            need(not P(path).exists(),'existing installation: '+path)
-        need('site-deploy' not in [g.gr_name for g in grp.getgrall()] and not P('/site.swap').exists(),'existing group or swap file')
+        # Do not infer site ownership from package files or system database directories.
+        # APT can install missing packages on top of the customer's stock image.
+        need(not state.is_symlink(),'unsafe bootstrap state')
         for account in (admin,web):
-            need(not any(x.pw_name==account for x in pwd.getpwall()) and not P('/home',account).exists(),'existing account/home: '+account)
-            need(not any(x.gr_name==account for x in grp.getgrall()),'existing group: '+account)
+            need(not exists(account),'existing login: '+account+'; choose another account name')
     else:
         old=json.loads(marker.read_text())
         new=json.loads(identity)
@@ -182,31 +181,50 @@ def confirm(message):
 def fetch(url,dest):
     run('curl','-q','--proto','=https','-fsSL','--retry','2','--connect-timeout','15','--max-time','180',url,'-o',str(dest))
 
-def packages():
-    log('Installing Ubuntu packages')
+def apt_cmd():
     apt=['apt-get','-o','APT::Update::Error-Mode=any']
     if C['PROXY']:
         for proto in ['http','https']:
             apt+=['-o','Acquire::'+proto+'::Proxy='+C['PROXY']]
+    return apt
+
+def packages():
+    log('Installing Ubuntu LAMP packages')
+    apt=apt_cmd()
     run(*apt,'update')
-    run(*apt,'install','-y',*('sudo apache2 libapache2-mod-php mysql-server php-cli php-mysql php-xml php-curl php-bcmath php-gd php-mbstring php-zip php-intl php-dev php-pear php-soap php-sqlite3 git openssh-client netcat-openbsd acl ca-certificates curl gnupg unzip zip htop build-essential').split())
+    # Follow development-tools: LAMP task first, then PHP extensions.
+    # On cloud/minimal images without Ubuntu task metadata use the equivalent packages.
+    stack=['apache2','mysql-server','libapache2-mod-php','php-mysql']
+    trial=sp.run([*apt,'install','--simulate','--no-remove','lamp-server^'],capture_output=True,text=True)
+    if trial.returncode==0 and 'lamp-server^' not in trial.stderr:
+        run(*apt,'install','--no-remove','-y','lamp-server^')
+    run(*apt,'install','--no-remove','-y',*stack,*('sudo software-properties-common php-cli php-xml php-curl php-bcmath php-gd php-mbstring php-zip php-intl php-dev php-pear php-soap php-sqlite3 git openssh-client netcat-openbsd acl ca-certificates curl gnupg unzip zip htop build-essential').split())
     run('systemctl','stop','apache2')
     run('systemctl','disable','apache2')
     run('systemctl','enable','--now','mysql')
+
+def node_and_composer():
+    apt=apt_cmd()
     log('Installing Node.js 24')
     key=P('/usr/share/keyrings/site-node.gpg')
-    with tempfile.TemporaryDirectory() as d:
-        f=P(d)/'node.asc'
-        fetch('https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key',f)
-        run('gpg','--batch','--dearmor','-o',str(f)+'.gpg',str(f))
-        run('install','-m','644',str(f)+'.gpg',str(key))
-    save('/etc/apt/sources.list.d/site-node.list',f'deb [signed-by={key}] https://deb.nodesource.com/node_24.x nodistro main\n')
-    run(*apt,'update')
-    run(*apt,'install','-y','nodejs')
+    if not shutil.which('node') or not out('node','-v').startswith('v24.'):
+        sources=P('/etc/apt/sources.list.d')
+        if not any('deb.nodesource.com/node_24.x' in f.read_text(errors='replace') for f in [*sources.glob('*.list'),*sources.glob('*.sources')]):
+            with tempfile.TemporaryDirectory() as d:
+                f=P(d)/'node.asc'
+                fetch('https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key',f)
+                run('gpg','--batch','--dearmor','-o',str(f)+'.gpg',str(f))
+                run('install','-m','644',str(f)+'.gpg',str(key))
+            save('/etc/apt/sources.list.d/site-node.list',f'deb [signed-by={key}] https://deb.nodesource.com/node_24.x nodistro main\n')
+            run(*apt,'update')
+        run(*apt,'install','-y','nodejs')
     need(out('node','-v').startswith('v24.'),'expected Node 24')
     if not shutil.which('corepack'):
         run('npm','install','-g','corepack','--registry=https://registry.npmjs.org')
     run('corepack','enable','yarn')
+    if shutil.which('composer'):
+        run('composer','--no-plugins','--no-scripts','--version')
+        return
     log('Installing verified Composer installer')
     with tempfile.TemporaryDirectory() as d:
         installer=P(d)/'setup.php'
@@ -237,7 +255,7 @@ def out_sudo(name):
 def accounts(password):
     log('Creating least-privilege accounts')
     if not exists(web):
-        run('useradd','-r','-U','-d','/nonexistent','-s','/usr/sbin/nologin',web)
+        run('useradd','-r',*(['-g',web] if web in [g.gr_name for g in grp.getgrall()] else ['-U']),'-d','/nonexistent','-s','/usr/sbin/nologin',web)
     if not exists(admin):
         if 'site-deploy' not in [g.gr_name for g in grp.getgrall()]:
             run('groupadd','site-deploy')
@@ -263,27 +281,55 @@ def accounts(password):
         run('hostnamectl','set-hostname',site)
         save(state/'hostname-set','done\n',0o600)
 
+def mysql_client(user, password=None):
+    # Short-lived mode 600 client config on /run. Never pass passwords in argv or environment variables.
+    import contextlib
+    @contextlib.contextmanager
+    def session():
+        options=['--no-defaults']
+        with tempfile.TemporaryDirectory(dir='/run') as folder:
+            if password is not None:
+                file=P(folder)/'client.cnf'
+                escaped=password.replace('\\','\\\\').replace('"','\\"')
+                save(file,'[client]\npassword="'+escaped+'"\n',0o600)
+                options=['--defaults-file='+str(file)]
+            yield ['mysql',*options,'--protocol=socket','-u'+user,'--batch','--skip-column-names']
+    return session()
+
+def sql_call(cli,query):
+    return sp.run(cli,input=query+'\n',text=True,capture_output=True)
+
+def provision_database(cli,password):
+    # The system schema is normal, even on a new server. Only touch the selected site.
+    probe=sql_call(cli,"SELECT @@partial_revokes;")
+    pattern=db if probe.returncode==0 and probe.stdout.strip()=='1' else db.replace('_','\\_')
+    quoted=password.replace("'","''")
+    result=sql_call(cli,f"""SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';
+CREATE USER IF NOT EXISTS '{dbuser}'@'localhost' IDENTIFIED BY '{quoted}';""")
+    need(result.returncode==0,'cannot create site user; check password policy and MySQL privileges')
+    with mysql_client(dbuser,password) as app:
+        need(sql_call(app,'SELECT 1;').returncode==0,'DB_USER already has a different password or cannot log in; supply its current password or choose another DB_USER')
+        result=sql_call(cli,f"""CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4;
+GRANT ALL PRIVILEGES ON `{pattern}`.* TO '{dbuser}'@'localhost';""")
+        need(result.returncode==0,'cannot create database or grant site privileges')
+        need(sql_call(app,f'USE `{db}`; SELECT 1;').returncode==0,'site database login failed')
+
 def mysql(password):
     if (state/'db-ready').exists():
         log('Database already provisioned; keeping current credentials')
         return
-    sql=['mysql','--no-defaults','--protocol=socket','-uroot','--batch','--skip-column-names']
-    # Refuse pre-existing objects. Resume after a partial create only on this fresh host.
-    if not (state/'db-begin').exists():
-        count=out(*sql,data=f"SELECT (SELECT COUNT(*) FROM mysql.user WHERE User='{dbuser}') + (SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='{db}');")
-        need(count=='0','database or user already exists')
-        save(state/'db-begin','yes\n',0o600)
-    # Escape grant wildcards on default MySQL installs.
-    pattern=db if out(*sql,data='SELECT @@partial_revokes;')=='1' else db.replace('_','\\_')
-    quoted=password.replace("'","''")
-    query=f"""SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';
-CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4;
-CREATE USER IF NOT EXISTS '{dbuser}'@'localhost' IDENTIFIED BY '{quoted}';
-ALTER USER '{dbuser}'@'localhost' IDENTIFIED BY '{quoted}';
-GRANT ALL PRIVILEGES ON `{pattern}`.* TO '{dbuser}'@'localhost';
-"""
-    result=sp.run(sql,input=query,text=True,stdout=sp.DEVNULL,stderr=sp.PIPE)
-    need(result.returncode==0,'database provisioning failed; review MySQL service and password policy')
+    with mysql_client('root') as cli:
+        result=sql_call(cli,'SELECT 1;')
+        if result.returncode==0:
+            provision_database(cli,password)
+        else:
+            need('Access denied' in result.stderr,'local MySQL socket unavailable; check systemctl status mysql')
+            import warnings
+            warnings.simplefilter('error',getpass.GetPassWarning)
+            existing=getpass.getpass('Existing MySQL root password (unchanged): ')
+            with mysql_client('root',existing) as auth:
+                need(sql_call(auth,'SELECT 1;').returncode==0,'MySQL root login failed; credentials unchanged')
+                provision_database(auth,password)
     save(state/'db-ready','done\n',0o600)
 
 def swap():
@@ -403,6 +449,9 @@ def config_server():
         content,n=re.subn('(?m)^export APACHE_RUN_'+key+'=.*$', 'export APACHE_RUN_'+key+'='+web,content)
         need(n==1,'unexpected apache envvars')
     save(e,content)
+    if P('/etc/apache2/mods-enabled/mpm_event.load').exists():
+        run('a2dismod','mpm_event')
+        run('a2enmod','mpm_prefork')
     run('a2enmod','rewrite','headers','ssl','php'+php)
     if P('/etc/apache2/sites-enabled/000-default.conf').exists():
         run('a2dissite','000-default')
@@ -556,21 +605,20 @@ def install():
     if (state/'ready').exists():
         log('Host already installed. Deploy as '+admin+' then use apply.')
         return
-    need(not root.exists() or not any(root.iterdir()),'site not empty; review before continuing')
+    log('Using site folder: '+str(root))
     confirm('Dedicated NEW host only: set hostname, create users, install packages and leave Apache stopped until apply.')
     pw='' if (state/'password-set').exists() else secret('ADMIN_PASSWORD')
     dbpw='' if (state/'db-ready').exists() else secret('DB_PASSWORD')
     need(not pw or pw!=dbpw,'use different passwords')
     state.mkdir(mode=0o700,exist_ok=True)
-    if not marker.exists():
-        check_apache(P('/etc/apache2'))
     save(marker,identity,0o600)
     backup_apache(P('/etc/apache2'))
     packages()
     accounts(pw)
     mysql(dbpw)
-    swap()
     config_server()
+    node_and_composer()
+    swap()
     tools()
     save(state/'ready','done\n',0o600)
     log(f'Ready. Apache is offline. su - {admin} ; cd {root} ; deploy, exit, then bash /root/install.sh apply')
