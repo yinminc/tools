@@ -66,7 +66,7 @@ def config(path):
     for k in ['WEB_USER','ADMIN_USER','DB_USER']:
         need(re.fullmatch('[a-z][a-z0-9_-]{0,30}',c[k]) and c[k] not in
              ('root','mysql','www-data','ubuntu','daemon','nobody','sudo','adm','staff','users','system','operator'), 'check '+k)
-    need(c['WEB_USER']!=c['ADMIN_USER'],'accounts must differ')
+    need(c['WEB_USER']!=c['ADMIN_USER'] and c['WEB_USER']!='admin','use distinct web and deployment accounts; reserve admin for deployment')
     need(re.fullmatch('[A-Za-z0-9_]{1,60}',c['DB_NAME']),'set DB_NAME (letters, numbers, underscore)')
     label=r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
     need(re.fullmatch(label,c['SITE']) and c['SITE']!='html','set SITE (short host name, also site folder)')
@@ -227,11 +227,67 @@ def exists(user):
     try: return pwd.getpwnam(user)
     except KeyError: return None
 
+def sudo_guard():
+    # Ubuntu may still grant sudo to %admin. Restrict just this deployment login.
+    if admin!='admin': return
+    path=P('/etc/sudoers.d/zz-site-admin-no-sudo')
+    rule=f'{admin} ALL=(ALL:ALL) !ALL\n'
+    need(not path.is_symlink() and (not path.exists() or path.read_text()==rule),'review '+str(path))
+    if not path.exists():
+        with tempfile.TemporaryDirectory(dir=state) as d:
+            candidate=P(d)/'rule'
+            save(candidate,rule,0o440)
+            run('visudo','-cf',str(candidate))
+            save(path,rule,0o440)
+    run('visudo','-c','-q')
+
+def check_no_sudo(name):
+    rules=[x.strip() for x in out_sudo(name).splitlines() if x.lstrip().startswith('(')]
+    if not rules: return
+    need(name==admin and re.fullmatch(r'\(ALL\s*:\s*ALL\)\s+!ALL',rules[-1]),'review sudo grants: '+name)
+    probe=sp.run(['sudo','-n','-l','-U',name,'--','/usr/bin/id'],capture_output=True)
+    need(probe.returncode==1,'unexpected sudo permission: '+name)
+
+def deploy_account():
+    u=exists(admin)
+    groups={g.gr_name:g for g in grp.getgrall()}
+    target=groups.get(admin)
+    if target: need(target.gr_gid>0,'unsafe deployment group')
+    if u:
+        need(u.pw_uid>0 and u.pw_dir==str(home),'unexpected deployment account')
+        if target and u.pw_gid==target.gr_gid:
+            sudo_guard()
+            return
+        legacy=groups.get('site-deploy')
+        need(legacy and u.pw_gid==legacy.gr_gid,'unexpected deployment group')
+        offline_deploy()
+        sudo_guard()
+        if not target and not legacy.gr_mem and not any(x.pw_gid==legacy.gr_gid and x.pw_uid!=u.pw_uid for x in pwd.getpwall()):
+            # Preserve numeric GID and file ownership on upgrades.
+            run('groupmod','-n',admin,'site-deploy')
+        else:
+            if not target: run('groupadd',admin)
+            run('usermod','-g',admin,admin)
+            for folder in (home,root):
+                if folder.is_dir() and not folder.is_symlink():
+                    run('find',str(folder),'-xdev','-user',admin,'-group','site-deploy','-exec','chgrp','-h',admin,'{}','+')
+    else:
+        sudo_guard()
+        if not target: run('groupadd',admin)
+        run('useradd','-m','-g',admin,'-s','/bin/bash',admin)
+
+def update_group():
+    need(marker.exists() and exists(admin),'run install first')
+    deploy_account()
+    access_checks()
+    run('id',admin)
+    log('Primary group updated. Site files keep their web group.')
+
 def access_checks():
-    for name,group in [(admin,'site-deploy'),(web,web)]:
+    for name,group in [(admin,admin),(web,web)]:
         u=pwd.getpwnam(name)
         need(u.pw_uid>0 and u.pw_gid==grp.getgrnam(group).gr_gid and out('id','-nG',name).split()==[group],'unexpected groups: '+name)
-        need(not any(line.lstrip().startswith('(') for line in out_sudo(name).splitlines()),'review sudo grants: '+name)
+        check_no_sudo(name)
     need(pwd.getpwnam(web).pw_shell=='/usr/sbin/nologin' and out('passwd','-S',web).split()[1]=='L','check web login lock')
     need(pwd.getpwnam(admin).pw_dir==str(home),'check admin home')
 
@@ -244,10 +300,7 @@ def accounts(password):
     log('Creating least-privilege accounts')
     if not exists(web):
         run('useradd','-r',*(['-g',web] if web in [g.gr_name for g in grp.getgrall()] else ['-U']),'-d','/nonexistent','-s','/usr/sbin/nologin',web)
-    if not exists(admin):
-        if 'site-deploy' not in [g.gr_name for g in grp.getgrall()]:
-            run('groupadd','site-deploy')
-        run('useradd','-m','-g','site-deploy','-s','/bin/bash',admin)
+    deploy_account()
     access_checks()
     if not (state/'password-set').exists():
         run('chpasswd',data=admin+':'+password+'\n')
@@ -629,6 +682,7 @@ def apply():
 
 def install():
     if (state/'ready').exists():
+        update_group()
         log('Host already installed. Deploy as '+admin+' then use apply.')
         return
     log('Using site folder: '+str(root))
@@ -657,7 +711,7 @@ def main():
         need(os.geteuid()==0 and script.parent==P('/root'),'run from /root')
         upgrade(script,P('/root/install.sh'))
         return
-    need(action in (['check'],['install'],['apply'],['verify'],['tools']),'use check, install, tools, apply or verify')
+    need(action in (['check'],['install'],['apply'],['verify'],['tools'],['group']),'use check, install, tools, group, apply or verify')
     C=config(script)
     site,domain,admin,web,db,dbuser=[C[k] for k in ('SITE','DOMAIN','ADMIN_USER','WEB_USER','DB_NAME','DB_USER')]
     root=P('/var/www')/site
@@ -680,6 +734,7 @@ def main():
     with open('/run/site-bootstrap.lock','w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if action==['install']: install()
+        elif action==['group']: update_group()
         elif action==['tools']:
             need(marker.exists() and exists(admin),'finish account creation first')
             tools()
