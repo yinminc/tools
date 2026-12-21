@@ -26,7 +26,7 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 exec /usr/bin/python3 -I - "$0" "$@" <<'SITE_PY'
 import os, sys, re, stat, pwd, grp, subprocess as sp, tempfile, getpass, shlex
-import hashlib, shutil, fcntl, json, urllib.parse
+import shutil, fcntl, json, urllib.parse
 SUPPORTED=('24.04',)
 from pathlib import Path as P
 
@@ -198,12 +198,12 @@ def packages():
     trial=sp.run([*apt,'install','--simulate','--no-remove','lamp-server^'],capture_output=True,text=True)
     if trial.returncode==0 and 'lamp-server^' not in trial.stderr:
         run(*apt,'install','--no-remove','-y','lamp-server^')
-    run(*apt,'install','--no-remove','-y',*stack,*('sudo software-properties-common php-cli php-xml php-curl php-bcmath php-gd php-mbstring php-zip php-intl php-dev php-pear php-soap php-sqlite3 git openssh-client netcat-openbsd acl ca-certificates curl gnupg unzip zip htop build-essential').split())
+    run(*apt,'install','--no-remove','-y',*stack,*('sudo software-properties-common php-cli php-xml php-curl php-bcmath php-gd php-mbstring php-zip php-intl php-dev php-pear php-soap php-sqlite3 git openssh-client netcat-openbsd acl ca-certificates curl wget gnupg unzip zip htop build-essential').split())
     run('systemctl','stop','apache2')
     run('systemctl','disable','apache2')
     run('systemctl','enable','--now','mysql')
 
-def node_and_composer():
+def node_runtime():
     apt=apt_cmd()
     log('Installing Node.js 24')
     key=P('/usr/share/keyrings/site-node.gpg')
@@ -222,18 +222,6 @@ def node_and_composer():
     if not shutil.which('corepack'):
         run('npm','install','-g','corepack','--registry=https://registry.npmjs.org')
     run('corepack','enable','yarn')
-    if shutil.which('composer'):
-        run('composer','--no-plugins','--no-scripts','--version')
-        return
-    log('Installing verified Composer installer')
-    with tempfile.TemporaryDirectory() as d:
-        installer=P(d)/'setup.php'
-        sig=P(d)/'sha384'
-        fetch('https://getcomposer.org/installer',installer)
-        fetch('https://composer.github.io/installer.sig',sig)
-        need(sig.read_text().strip()==hashlib.sha384(installer.read_bytes()).hexdigest(),'Composer checksum mismatch')
-        run('php',str(installer),'--install-dir=/usr/local/bin','--filename=composer',cwd=d)
-    run('composer','--no-plugins','--no-scripts','--version')
 
 def exists(user):
     try: return pwd.getpwnam(user)
@@ -271,7 +259,7 @@ def accounts(password):
     # root never sources files owned by the deploy user
     lines=['if [ "$(id -un)" = '+admin+' ]; then','  umask 027']
     lines += ['  export '+k+'='+shlex.quote(v) for k,v in proxy().items()]
-    lines+=['  export PATH="$PATH:$HOME/.config/composer/vendor/bin:$HOME/.composer/vendor/bin"','fi','']
+    lines+=['  export PATH="$HOME/.local/bin:$PATH:$HOME/.config/composer/vendor/bin:$HOME/.composer/vendor/bin"','fi','']
     save('/etc/profile.d/site-deploy.sh','\n'.join(lines))
     if not (state/'hostname-set').exists():
         h=P('/etc/hosts')
@@ -361,15 +349,53 @@ def swap():
         run('systemctl','daemon-reload')
 
 def tools():
-    log('Installing deploy tools as '+admin)
-    env=dict(proxy(),HOME=str(home),PATH='/usr/local/bin:/usr/bin:/bin',LANG='C.UTF-8',COMPOSER_NO_INTERACTION='1')
-    def deploy(*args):
-        run('runuser','-u',admin,'--',*args,env=env,cwd=home)
-    deploy('corepack','install','-g','yarn@4')
-    deploy('corepack','yarn','--version')
-    if C['LYRA']=='yes':
-        deploy('composer','global','require','lyrasoft/cli','--prefer-dist','--no-interaction')
-        deploy('bash','-c','"$(composer global config bin-dir --absolute)/lyra" --version')
+    # Use only the configured deployment user for Yarn, Composer and LYRA.
+    # Pass a minimal environment after sudo so sudo's env_reset cannot lose the proxy.
+    env=dict(proxy(),HOME=str(home),USER=admin,LOGNAME=admin,DEPLOY_USER=admin,
+             INSTALL_LYRA=C['LYRA'],PATH='/usr/local/bin:/usr/bin:/bin',LANG='C.UTF-8')
+    run('sudo','-n','-u',admin,'-H','--','/usr/bin/env','-i',
+        *(k+'='+v for k,v in env.items()),'/bin/bash','--noprofile','--norc','-c',DEPLOY_SCRIPT)
+
+DEPLOY_SCRIPT=r"""
+set -euo pipefail
+umask 027
+[[ $EUID != 0 && $(id -un) == "$DEPLOY_USER" && $HOME == "/home/$DEPLOY_USER" ]] || {
+  echo "STOP: wrong deployment identity or HOME" >&2
+  exit 1
+}
+cd "$HOME"
+export PATH="$HOME/.local/bin:$PATH:$HOME/.config/composer/vendor/bin:$HOME/.composer/vendor/bin"
+export COMPOSER_NO_INTERACTION=1 COREPACK_ENABLE_AUTO_PIN=0
+echo "Installing Yarn, Composer and optional LYRA CLI as $(id -un) (HOME=$HOME)"
+corepack install yarn@4 -g
+corepack yarn --version
+if [[ ! -e .yarnrc.yml ]]; then
+  printf '%s\n' 'enableMessageNames: false' 'nodeLinker: node-modules' > .yarnrc.yml
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+if ! command -v composer >/dev/null; then
+  mkdir -p "$HOME/.local/bin"
+  wget -q --timeout=30 --tries=3 https://raw.githubusercontent.com/composer/getcomposer.org/76a7060ccb93902cd7576b67264ad91c8a2700e2/web/installer -O "$tmp/setup.php" || {
+    echo 'Composer installer download failed; check proxy access to raw.githubusercontent.com' >&2
+    exit 1
+  }
+  printf '%s  %s\n' '48e3236262b34d30969dca3c37281b3b4bbe3221bda826ac6a9a62d6444cdb0dcd0615698a5cbe587c3f0fe57a54d8f5' "$tmp/setup.php" | sha384sum -c -
+  php "$tmp/setup.php" --quiet --install-dir="$HOME/.local/bin" --filename=composer </dev/null
+fi
+composer --no-plugins --no-scripts --version
+if [[ $INSTALL_LYRA == yes ]]; then
+  if ! command -v lyra >/dev/null; then
+    curl -qfsSL --proto '=https' --retry 2 --max-time 120 https://raw.githubusercontent.com/lyrasoft/lyra-cli/master/resources/installer/lyra-cli-installer.php -o "$tmp/lyra.php"
+    php "$tmp/lyra.php" </dev/null
+  fi
+  bin=$(composer global config bin-dir --absolute --no-interaction)
+  "$bin/lyra" --version
+fi
+line='export PATH="$HOME/.local/bin:$PATH:$HOME/.config/composer/vendor/bin:$HOME/.composer/vendor/bin"'
+grep -Fqx "$line" .bashrc 2>/dev/null || printf '\n%s\n' "$line" >> .bashrc
+echo "Deployment tools verified as $DEPLOY_USER"
+"""
 
 def apache_conf():
     old=pub/'files'
@@ -617,7 +643,7 @@ def install():
     accounts(pw)
     mysql(dbpw)
     config_server()
-    node_and_composer()
+    node_runtime()
     swap()
     tools()
     save(state/'ready','done\n',0o600)
@@ -631,7 +657,7 @@ def main():
         need(os.geteuid()==0 and script.parent==P('/root'),'run from /root')
         upgrade(script,P('/root/install.sh'))
         return
-    need(action in (['check'],['install'],['apply'],['verify']),'use check, install, apply or verify')
+    need(action in (['check'],['install'],['apply'],['verify'],['tools']),'use check, install, tools, apply or verify')
     C=config(script)
     site,domain,admin,web,db,dbuser=[C[k] for k in ('SITE','DOMAIN','ADMIN_USER','WEB_USER','DB_NAME','DB_USER')]
     root=P('/var/www')/site
@@ -654,6 +680,9 @@ def main():
     with open('/run/site-bootstrap.lock','w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if action==['install']: install()
+        elif action==['tools']:
+            need(marker.exists() and exists(admin),'finish account creation first')
+            tools()
         else:
             need((state/'ready').exists(),'finish install first')
             if action==['apply']: apply()
