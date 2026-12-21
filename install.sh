@@ -106,6 +106,44 @@ def proxy():
         vals.update(no_proxy=C['NO_PROXY'],NO_PROXY=C['NO_PROXY'])
     return vals
 
+def check_apache(base):
+    target=base/'sites-available/site.conf'
+    need(not target.exists() and not target.is_symlink(),'would overwrite '+str(target))
+    enabled=base/'sites-enabled'
+    active=sorted(str(x) for x in enabled.glob('*.conf') if x.name!='000-default.conf')
+    need(not active,'other enabled sites: '+', '.join(active))
+    if (base/'apache2.conf').exists():
+        log('Existing Apache detected. Verify 000-default has no live traffic. Installation backs up /etc/apache2, changes worker identity and disables the default site.')
+
+def backup_apache(base):
+    dest=state/'apache2.before'
+    if dest.exists() or not base.is_dir(): return
+    with tempfile.TemporaryDirectory(dir=state) as d:
+        stage=P(d)/'original'
+        run('cp','-a',str(base),str(stage))
+        stage.rename(dest)
+    log('Original Apache configuration: '+str(dest))
+
+def upgrade(src,dst):
+    # Carry only literal configuration data into the new, trusted template.
+    need(src!=dst and dst.is_file() and not dst.is_symlink(),'download the new version separately and keep the original install.sh')
+    for f in (src,dst):
+        need(f.stat().st_uid==0 and not f.stat().st_mode&0o077,'use root-owned mode 600 files')
+    config(dst)
+    def split(f):
+        before,sep,tail=f.read_text().partition(": <<'SITE_CONFIG'\n")
+        block,end,after=tail.partition('\nSITE_CONFIG\n')
+        need(sep and end,'invalid configuration markers')
+        return before+sep,block,end+after
+    head,_,body=split(src)
+    oldhead,block,oldbody=split(dst)
+    need(oldhead==head and oldbody.startswith('\nSITE_CONFIG\n# bash install.sh'),'custom header: update manually')
+    backup=dst.with_name('install.sh.before')
+    need(not backup.exists() and not backup.is_symlink(),'backup already exists: '+str(backup))
+    save(backup,dst.read_text(),0o600)
+    save(dst,head+block+body,0o600)
+    log('Updated install.sh, retained configuration. Keep install.sh.before private. Run bash install.sh check.')
+
 def preflight():
     need(os.geteuid()==0 and sys.platform=='linux','use root on Ubuntu')
     need(script.parent==P('/root') and script.stat().st_uid==0 and not script.stat().st_mode&0o077,'save in /root and chmod 600 before editing')
@@ -118,7 +156,8 @@ def preflight():
         need(not state.exists() or (not state.is_symlink() and not any(state.iterdir())),'unexpected bootstrap state')
         need(not P('/etc/profile.d/site-deploy.sh').exists() and not P('/etc/apt/sources.list.d/site-node.list').exists(),'existing site settings')
         need(not root.exists() or not any(root.iterdir()),'fresh hosts only: site not empty')
-        for path in ['/etc/apache2/apache2.conf','/var/lib/mysql/mysql','/etc/apt/sources.list.d/nodesource.list','/etc/apt/sources.list.d/nodesource.sources','/usr/local/bin/composer']:
+        check_apache(P('/etc/apache2'))
+        for path in ['/var/lib/mysql/mysql','/etc/apt/sources.list.d/nodesource.list','/etc/apt/sources.list.d/nodesource.sources','/usr/local/bin/composer']:
             need(not P(path).exists(),'existing installation: '+path)
         need('site-deploy' not in [g.gr_name for g in grp.getgrall()] and not P('/site.swap').exists(),'existing group or swap file')
         for account in (admin,web):
@@ -365,7 +404,8 @@ def config_server():
         need(n==1,'unexpected apache envvars')
     save(e,content)
     run('a2enmod','rewrite','headers','ssl','php'+php)
-    run('a2dissite','000-default')
+    if P('/etc/apache2/sites-enabled/000-default.conf').exists():
+        run('a2dissite','000-default')
     save('/etc/apache2/sites-available/site.conf',apache_conf())
     run('a2ensite','site')
     # Keep the server fail-closed until first apply.
@@ -522,7 +562,10 @@ def install():
     dbpw='' if (state/'db-ready').exists() else secret('DB_PASSWORD')
     need(not pw or pw!=dbpw,'use different passwords')
     state.mkdir(mode=0o700,exist_ok=True)
+    if not marker.exists():
+        check_apache(P('/etc/apache2'))
     save(marker,identity,0o600)
+    backup_apache(P('/etc/apache2'))
     packages()
     accounts(pw)
     mysql(dbpw)
@@ -535,8 +578,12 @@ def install():
 def main():
     global C,script,admin,web,home,root,private,pub,doc,site,domain,state,marker,identity,db,dbuser
     action=sys.argv[2:] or ['install']
-    need(action in (['check'],['install'],['apply'],['verify']),'use check, install, apply or verify')
     script=P(sys.argv[1]).resolve()
+    if action==['upgrade']:
+        need(os.geteuid()==0 and script.parent==P('/root'),'run from /root')
+        upgrade(script,P('/root/install.sh'))
+        return
+    need(action in (['check'],['install'],['apply'],['verify']),'use check, install, apply or verify')
     C=config(script)
     site,domain,admin,web,db,dbuser=[C[k] for k in ('SITE','DOMAIN','ADMIN_USER','WEB_USER','DB_NAME','DB_USER')]
     root=P('/var/www')/site
